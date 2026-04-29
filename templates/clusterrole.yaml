@@ -1,0 +1,17 @@
+{{- if .Values.vigiles.enabled }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vigiles-probe
+  labels:
+    {{- include "hunt.labels" . | nindent 4 }}
+rules:
+  # Read pod metadata to attach namespace/pod name context to kernel events
+  - apiGroups: [""]
+    resources: ["pods", "nodes"]
+    verbs: ["get", "list", "watch"]
+  # Read namespace labels for policy scoping
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+{{- end }}

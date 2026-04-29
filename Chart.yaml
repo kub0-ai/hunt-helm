@@ -1,0 +1,31 @@
+apiVersion: v2
+name: hunt
+description: >
+  kub0 Hunt — kernel-level threat detection via eBPF TracingPolicies.
+  Deploys Tetragon TracingPolicies covering 11 MITRE ATT&CK tactics and
+  the vigiles-probe eBPF sensor that streams behavioral events to the kub0
+  analysis engine.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - security
+  - ebpf
+  - bpf
+  - kubernetes
+  - tetragon
+  - threat-detection
+  - mitre-attack
+  - zero-trust
+home: https://kub0.ai
+sources:
+  - https://github.com/kub0-ai/hunt
+maintainers:
+  - name: kub0
+    email: contact@kub0.ai
+dependencies: []
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/signKey: |
+    fingerprint: contact@kub0.ai
+    url: https://kub0.ai/pgp-key.asc

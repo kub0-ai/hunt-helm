@@ -1,0 +1,91 @@
+{{- if .Values.vigiles.enabled }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vigiles-probe
+  namespace: {{ include "hunt.namespace" . }}
+  labels:
+    {{- include "hunt.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "hunt.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "hunt.selectorLabels" . | nindent 8 }}
+      annotations:
+        container.apparmor.security.beta.kubernetes.io/vigiles-probe: unconfined
+    spec:
+      hostPID: true
+      securityContext:
+        seccompProfile:
+          type: Unconfined
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers:
+          {{- toYaml .Values.vigiles.dnsConfig.nameservers | nindent 10 }}
+        searches:
+          {{- toYaml .Values.vigiles.dnsConfig.searches | nindent 10 }}
+        options:
+          {{- toYaml .Values.vigiles.dnsConfig.options | nindent 10 }}
+      serviceAccountName: vigiles-probe
+      # eBPF binary is x86_64-only. Restrict to amd64 nodes.
+      nodeSelector:
+        {{- toYaml .Values.vigiles.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml .Values.vigiles.tolerations | nindent 8 }}
+      containers:
+        - name: vigiles-probe
+          image: "{{ .Values.vigiles.image.repository }}:{{ .Values.vigiles.image.tag }}"
+          imagePullPolicy: {{ .Values.vigiles.image.pullPolicy }}
+          args:
+            - "--mode=api"
+            - "--api-url={{ .Values.vigiles.apiUrl }}"
+          securityContext:
+            privileged: true
+            readOnlyRootFilesystem: true
+            runAsUser: 0
+            seccompProfile:
+              type: Unconfined
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.vigiles.logLevel | quote }}
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- if .Values.token }}
+            - name: KUB0_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kub0-token
+                  key: token
+            {{- end }}
+          resources:
+            {{- toYaml .Values.vigiles.resources | nindent 12 }}
+          volumeMounts:
+            - name: proc
+              mountPath: /proc
+              readOnly: true
+            - name: debugfs
+              mountPath: /sys/kernel/debug
+              readOnly: true
+            - name: securityfs
+              mountPath: /sys/kernel/security
+              readOnly: true
+      volumes:
+        - name: proc
+          hostPath:
+            path: /proc
+        - name: debugfs
+          hostPath:
+            path: /sys/kernel/debug
+        - name: securityfs
+          hostPath:
+            path: /sys/kernel/security
+{{- end }}
