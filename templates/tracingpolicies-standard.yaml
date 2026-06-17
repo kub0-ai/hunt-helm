@@ -1,0 +1,1212 @@
+{{- if and .Values.hunt.enabled (or (eq .Values.hunt.tier "standard") (eq .Values.hunt.tier "full")) }}
+# Standard tier — 12 additional TracingPolicies (~300-500Mi cumulative)
+# Included in: standard, full
+---
+# TracingPolicy: C2 beaconing and network communications (cluster-wide)
+# Catches: outbound TCP/UDP connections, raw socket creation,
+#          DNS over non-standard ports, ICMP tunnel patterns
+# ATT&CK: T1071 (Application Layer Protocol), T1095 (Non-Application Layer Protocol),
+#         T1571 (Non-Standard Port), T1572 (Protocol Tunneling)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: c2-beaconing
+  annotations:
+    kub0.ai/demo: "true"
+spec:
+  kprobes:
+    # security_socket_connect — all outbound socket connections with peer info
+    - call: "security_socket_connect"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+        - index: 2
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # Raw socket creation — ICMP tunneling, custom protocol C2
+    - call: "__x64_sys_socket"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+        - index: 2
+          type: "int"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Equal"
+              values:
+                - "3"
+          matchActions:
+            - action: Post
+
+    # bind — process listening on unexpected ports
+    - call: "__x64_sys_bind"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # sendto — data exfil via UDP (DNS tunneling, ICMP payload)
+    - call: "__x64_sys_sendto"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 5
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # sendmsg — socket message send (covers unix domain + net sockets)
+    - call: "__x64_sys_sendmsg"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # sendmmsg — batch message send (multiple messages per syscall).
+    # Bypasses sendmsg monitoring: an attacker can batch-exfiltrate data with
+    # far fewer syscall events, reducing telemetry volume and avoiding per-call
+    # rate-based detection. Same socket target as sendmsg but higher throughput.
+    - call: "__x64_sys_sendmmsg"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"     # sockfd
+        - index: 2
+          type: "uint32" # vlen: number of messages in the batch
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # setsockopt — socket option manipulation (keepalive for persistent C2)
+    - call: "__x64_sys_setsockopt"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+        - index: 2
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+---
+# TracingPolicy: Cryptocurrency mining detection (cluster-wide)
+# Catches: CPU affinity pinning (miners lock threads to CPUs), I/O priority
+#          manipulation to stay below resource detection thresholds,
+#          and execution of known miner binaries.
+# Container CPU theft is the most common monetization path after initial access.
+# ATT&CK: T1496 (Resource Hijacking)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: crypto-mining
+spec:
+  tracepoints:
+    - subsystem: "syscalls"
+      event: "sys_enter_execve"
+      args:
+        - index: 0
+          type: "string"   # filename
+      selectors:
+        # Known miner binaries — any container executing these is compromised
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/xmrig"
+                - "/xmr-stak"
+                - "/cpuminer"
+                - "/minerd"
+                - "/ethminer"
+                - "/t-rex"
+                - "/nbminer"
+                - "/gminer"
+                - "/lolminer"
+          matchActions:
+            - action: Post
+
+        # Stratum proxy executables (pool proxy for mining fleet C2)
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/xmrig-proxy"
+                - "/stratum"
+                - "/pool-proxy"
+          matchActions:
+            - action: Post
+
+  kprobes:
+    # sched_setaffinity — miners pin threads to every CPU core
+    # Application containers rarely call this; miners always do
+    - call: "__x64_sys_sched_setaffinity"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"    # pid
+        - index: 1
+          type: "uint64" # cpusetsize
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # ioprio_set — miners lower their I/O priority to avoid alerting resource monitors
+    - call: "__x64_sys_ioprio_set"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"   # which (IOPRIO_WHO_PROCESS=1)
+        - index: 1
+          type: "int"   # who (pid)
+        - index: 2
+          type: "int"   # ioprio
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # mmap with MAP_HUGETLB — miners request huge pages to optimize memory-hard algos
+    # MAP_HUGETLB = 0x40000 (262144), PROT_READ|PROT_WRITE = 3
+    - call: "__x64_sys_mmap"
+      syscall: true
+      args:
+        - index: 0
+          type: "uint64"  # addr
+        - index: 1
+          type: "uint64"  # length
+        - index: 2
+          type: "uint64"  # prot
+        - index: 3
+          type: "uint64"  # flags
+      selectors:
+        # MAP_HUGETLB (0x40000 = 262144) — huge page backed anonymous mapping
+        - matchArgs:
+            - index: 3
+              operator: "Equal"
+              values:
+                - "262178"    # MAP_HUGETLB | MAP_ANONYMOUS | MAP_PRIVATE
+                - "262146"    # MAP_HUGETLB | MAP_ANONYMOUS
+          matchActions:
+            - action: Post
+---
+# TracingPolicy: Defense evasion techniques (cluster-wide)
+# Catches: log deletion, timestamp tampering, process attribute hiding,
+#          seccomp filter bypass, capability manipulation
+# ATT&CK: T1562 (Impair Defenses), T1070 (Indicator Removal),
+#         T1548.003 (Sudo/Sudoers abuse), T1134 (Access Token Manipulation)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: defense-evasion
+spec:
+  kprobes:
+    # utimensat — timestamp tampering to hide file modifications
+    - call: "__x64_sys_utimensat"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "string"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # futimesat — legacy timestamp tampering
+    - call: "__x64_sys_futimesat"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "string"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # prctl — process attribute manipulation (name change, dumpable bit)
+    - call: "__x64_sys_prctl"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "uint64"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # seccomp — loading new seccomp filter (bypass enforcement)
+    - call: "__x64_sys_seccomp"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # capset — modifying process capabilities
+    - call: "__x64_sys_capset"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # Log file deletion — indicator removal
+    - call: "security_inode_unlink"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/var/log"
+                - "/run/log"
+                - "/proc/1"
+          matchActions:
+            - action: Post
+
+    # LD_PRELOAD / library path writes — shared library injection
+    - call: "fd_install"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/etc/ld.so.preload"
+                - "/etc/ld.so.conf"
+                - "/usr/local/lib"
+                - "/usr/lib/x86_64-linux-gnu"
+          matchActions:
+            - action: Post
+
+    # sudo/sudoers modification — privilege escalation persistence
+    - call: "fd_install"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/etc/sudoers"
+                - "/etc/sudoers.d"
+                - "/etc/pam.d"
+          matchActions:
+            - action: Post
+---
+# TracingPolicy: System and network discovery (cluster-wide)
+# Catches: /proc/net reads, ARP/routing table access, hostname/OS fingerprinting,
+#          sysfs network enumeration, DNS resolution file reads
+# ATT&CK: T1082 (System Information Discovery), T1083 (File/Dir Discovery),
+#         T1016 (Network Configuration Discovery), T1087 (Account Discovery)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: discovery
+spec:
+  kprobes:
+    # /proc/net/* reads — network topology discovery (ARP, routes, connections)
+    - call: "fd_install"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/proc/net/arp"
+                - "/proc/net/route"
+                - "/proc/net/fib_trie"
+                - "/proc/net/tcp"
+                - "/proc/net/udp"
+                - "/proc/net/if_inet6"
+          matchActions:
+            - action: Post
+
+    # sysfs network interface enumeration
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/sys/class/net"
+                - "/sys/devices/virtual/net"
+          matchActions:
+            - action: Post
+
+    # /etc/hosts, /etc/resolv.conf — DNS/host resolution config
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/etc/hosts"
+                - "/etc/resolv.conf"
+                - "/etc/nsswitch.conf"
+                - "/etc/networks"
+                - "/etc/hostname"
+                - "/etc/os-release"
+                - "/etc/issue"
+          matchActions:
+            - action: Post
+
+    # /proc/cpuinfo, /proc/meminfo, /proc/version — hardware fingerprinting
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/proc/cpuinfo"
+                - "/proc/meminfo"
+                - "/proc/version"
+                - "/proc/sys/kernel"
+          matchActions:
+            - action: Post
+
+    # Account enumeration — /etc/passwd, /etc/group, /etc/shadow reads
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/etc/passwd"
+                - "/etc/shadow"
+                - "/etc/group"
+                - "/etc/gshadow"
+                - "/etc/sudoers"
+          matchActions:
+            - action: Post
+
+    # getdents64 — directory listing (bulk file/directory discovery)
+    - call: "__x64_sys_getdents64"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+---
+# TracingPolicy: Data exfiltration techniques (cluster-wide)
+# Catches: large file reads before network send, clipboard/pipe exfil,
+#          archive creation (staging), sensitive path access patterns
+# ATT&CK: T1041 (Exfiltration Over C2), T1030 (Data Transfer Size Limits),
+#         T1020 (Automated Exfiltration), T1560 (Archive Collected Data)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: exfiltration
+spec:
+  kprobes:
+    # splice — zero-copy data transfer from file to socket (fast exfil)
+    - call: "__x64_sys_splice"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 2
+          type: "int"
+        - index: 4
+          type: "uint64"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # sendfile — direct file-to-socket transfer (HTTP exfil, scp source)
+    - call: "__x64_sys_sendfile64"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # copy_file_range — kernel-space file-to-file copy.
+    # Unlike splice/sendfile, operates between two regular files (not just pipes).
+    # Executes entirely in kernel space with no user-space buffer, bypassing
+    # splice/sendfile monitors. Used to stage data from sensitive source fds
+    # (credentials, config) into attacker-controlled locations before exfil.
+    # Moved here from tp-vfs-manipulation to colocate exfiltration primitives.
+    - call: "__x64_sys_copy_file_range"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"     # fd_in: source file descriptor
+        - index: 2
+          type: "int"     # fd_out: destination file descriptor
+        - index: 4
+          type: "uint64"  # len: bytes being copied
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # Archive staging — tar/zip creation of sensitive paths
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/tmp"
+                - "/dev/shm"
+                - "/run/shm"
+          matchActions:
+            - action: Post
+
+    # Access to database files — credential/data staging
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/var/lib/mysql"
+                - "/var/lib/postgresql"
+                - "/var/lib/etcd"
+                - "/var/lib/kubelet"
+                - "/var/lib/rancher"
+          matchActions:
+            - action: Post
+
+    # inotify on watched dirs — adversary monitoring for new data to exfil
+    - call: "__x64_sys_inotify_add_watch"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "string"
+        - index: 2
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # pipe2 — staging data through unnamed pipes (covert channel)
+    - call: "__x64_sys_pipe2"
+      syscall: true
+      args:
+        - index: 1
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+---
+# TracingPolicy: Kubernetes API client execution inside pods (cluster-wide)
+# Catches: kubectl, crictl, helm, k9s execution from inside application containers.
+# These tools are management plane — their presence inside a running app container
+# means someone dropped them for cluster enumeration or lateral movement.
+# The SA token read is covered by credential-access TP; this catches the usage.
+# ATT&CK: T1613 (Container and Resource Discovery),
+#         T1552.007 (Container API credential use),
+#         T1610 (Deploy Container via API)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: k8s-api-client
+spec:
+  tracepoints:
+    - subsystem: "syscalls"
+      event: "sys_enter_execve"
+      args:
+        - index: 0
+          type: "string"   # filename
+      selectors:
+        # kubectl — Kubernetes CLI (should never run inside app containers)
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/kubectl"
+          matchActions:
+            - action: Post
+
+        # crictl — CRI management tool (container runtime access from inside pod)
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/crictl"
+          matchActions:
+            - action: Post
+
+        # helm — chart deploy from inside container (T1610)
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/helm"
+          matchActions:
+            - action: Post
+
+        # k9s, k0s — cluster management tools
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/k9s"
+                - "/k0s"
+          matchActions:
+            - action: Post
+
+        # kubeadm — node join/reset from inside container (cluster takeover attempt)
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/kubeadm"
+          matchActions:
+            - action: Post
+
+  kprobes:
+    # Connect to kube-apiserver ClusterIP (10.96.0.1:443 default)
+    # Also catches Headscale/internal K8s API access attempts
+    # We post all connects then let Vigiles filter — Tetragon can't match IP+port in v1.6.0
+    # The key signal is kubectl/crictl execve above; this is belt-and-suspenders
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        # Reading the service account token to then use against the API
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/run/secrets/kubernetes.io/serviceaccount/token"
+                - "/var/run/secrets/kubernetes.io/serviceaccount/token"
+                - "/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+          matchActions:
+            - action: Post
+---
+# TracingPolicy: K8s API server access from inside a container (cluster-wide)
+# Catches: processes inside containers reading Kubernetes service account tokens
+#          or kubeconfig files — the prerequisite for any K8s API lateral movement.
+#          A container reading its SA token then making outbound connections is
+#          the canonical pattern for:
+#            - SA token theft and replay from attacker infrastructure
+#            - kubectl from inside a pod (deploy attack pods, modify RBAC)
+#            - K8s API enumeration (list pods, secrets, configmaps)
+#            - Privilege escalation via ClusterRoleBinding manipulation
+#            - Secrets extraction via K8s API (/api/v1/namespaces/*/secrets)
+#
+# Two-stage detection:
+#   Stage 1 (this TP): SA token read — fd_install on the token file path
+#   Stage 2 (c2-beaconing TP): outbound TCP to kubernetes svc (10.43.0.1:443)
+#   Correlation: same container reads token → connects to K8s API = confirmed lateral
+#
+# Also catches reads to kubeconfig and in-cluster config paths used by kubectl
+# and K8s client libraries when running inside a pod.
+#
+# ATT&CK: T1528 (Steal Application Access Token — K8s service account),
+#         T1021 (Remote Services — K8s API lateral movement),
+#         T1613 (Container and Resource Discovery),
+#         T1552.007 (Unsecured Credentials: Container API)
+# Noise: low-moderate. Operators, controllers (flux, argo, cert-manager),
+#        monitoring agents (prometheus, otel) legitimately read SA tokens.
+#        Key signal: SA token read from a workload that is NOT a known controller
+#        (web app, scripting container, attacker tooling downloaded at runtime).
+#        Cross-reference with process name and parent lineage.
+#
+# Node: this TP complements sensitive-file-access (which catches /var/run/secrets
+#       broadly). This one is specifically tuned for the lateral movement chain:
+#       token read → API connect → discovery/escalation.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: k8s-api-from-pod
+  labels:
+    kub0.ai/policy: malint
+    kub0.ai/tactic: lateral-movement
+spec:
+  kprobes:
+    # fd_install — file open: catches SA token and kubeconfig reads
+    # Matches the full in-cluster token path and common kubeconfig locations
+    - call: "fd_install"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "file"
+      selectors:
+        # In-cluster service account token — the primary K8s auth credential
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/var/run/secrets/kubernetes.io/serviceaccount"
+          matchActions:
+            - action: Post
+
+        # Projected service account tokens (K8s 1.21+ bound tokens)
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/var/run/secrets/eks.amazonaws.com"
+                - "/var/run/secrets/azure"
+                - "/run/secrets/kubernetes.io"
+          matchActions:
+            - action: Post
+
+        # kubeconfig files — kubectl / client-go reads these when not in-cluster
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/root/.kube/config"
+                - "/home"
+                - "/.kube/config"
+          matchActions:
+            - action: Post
+
+    # kubectl binary execution inside a container — near-certain lateral movement
+    # Legitimate workloads almost never ship kubectl unless they're operators/CI
+    - call: "__x64_sys_execve"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/kubectl"
+                - "/k3s"
+                - "/helm"
+          matchActions:
+            - action: Post
+---
+# TracingPolicy: Lateral movement detection (cluster-wide)
+# Catches: SSH authorized_keys injection, known_hosts manipulation,
+#          SSH config writes, container runtime socket access for pivot
+# ATT&CK: T1021.004 (Remote Services: SSH), T1570 (Lateral Tool Transfer),
+#         T1563.001 (Remote Service Session Hijacking: SSH)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: lateral-movement
+spec:
+  kprobes:
+    # SSH authorized_keys writes — backdoor SSH key injection
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/.ssh/authorized_keys"
+                - "/.ssh/authorized_keys2"
+          matchActions:
+            - action: Post
+
+    # SSH config/key file writes — client config hijack
+    - call: "fd_install"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/etc/ssh/sshd_config"
+                - "/etc/ssh/ssh_config"
+                - "/root/.ssh"
+                - "/etc/ssh/ssh_host"
+          matchActions:
+            - action: Post
+
+    # Container runtime socket access — pivot to other containers/host
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/var/run/docker.sock"
+                - "/run/docker.sock"
+                - "/run/containerd/containerd.sock"
+                - "/run/crio/crio.sock"
+                - "/var/run/containerd/containerd.sock"
+          matchActions:
+            - action: Post
+
+    # nsenter-style namespace fd access — join other namespaces
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/proc/1/ns"
+                - "/proc/1/fd"
+          matchActions:
+            - action: Post
+
+    # TCP socket creation — outbound lateral connections
+    - call: "__x64_sys_socket"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+        - index: 2
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # connect — track all outbound connections for C2/lateral movement
+    - call: "__x64_sys_connect"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+---
+# TracingPolicy: Persistence mechanisms (cluster-wide)
+# Catches: crontab writes, systemd unit installs, profile/rc modifications,
+#          at job scheduling, init.d additions
+# ATT&CK: T1053.003 (Cron), T1546.004 (Unix Shell Config Mod),
+#         T1547 (Boot/Logon Autostart Execution)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: persistence
+spec:
+  kprobes:
+    # cron file writes — scheduled persistence via crontab
+    - call: "fd_install"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/etc/cron"
+                - "/var/spool/cron"
+                - "/etc/crontab"
+                - "/var/spool/at"
+          matchActions:
+            - action: Post
+
+    # systemd unit file writes — service persistence
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/etc/systemd/system"
+                - "/usr/lib/systemd/system"
+                - "/run/systemd/system"
+                - "/etc/systemd/user"
+                - "/usr/lib/systemd/user"
+          matchActions:
+            - action: Post
+
+    # shell profile/rc writes — login persistence
+    - call: "fd_install"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/etc/profile"
+                - "/etc/bash"
+                - "/etc/rc"
+                - "/etc/init.d"
+                - "/etc/init"
+                - "/etc/environment"
+                - "/etc/ld.so"
+          matchActions:
+            - action: Post
+
+    # systemd daemon-reload / enable — activating new units
+    - call: "__x64_sys_kill"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # motd/update-motd.d writes — banner/hook persistence
+    - call: "fd_install"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/etc/update-motd.d"
+                - "/etc/motd"
+                - "/etc/sysctl.d"
+                - "/etc/modules-load.d"
+                - "/etc/modprobe.d"
+          matchActions:
+            - action: Post
+---
+# TracingPolicy: Rootkit and anti-forensics indicator detection (cluster-wide)
+# Catches: hiding from kernel tracers via tracefs writes, tun/tap device creation
+#          for covert C2 tunnels, disabling perf events, /proc/sysrq-trigger abuse.
+#          These are post-exploitation hardening moves — attacker is already in and
+#          trying to hide from detection systems including Tetragon itself.
+# ATT&CK: T1014 (Rootkit), T1027.005 (Indicator Removal from Tools),
+#         T1562.001 (Impair Defenses: Disable or Modify Tools),
+#         T1090.001 (Proxy: Internal Proxy via tun device)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: rootkit-indicators
+spec:
+  kprobes:
+    # ioctl TUNSETIFF — create tun/tap device for covert C2 tunnel
+    # Legitimate containers never create tun/tap devices
+    - call: "__x64_sys_ioctl"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "uint64"
+      selectors:
+        # TUNSETIFF = 0x400454ca
+        - matchArgs:
+            - index: 1
+              operator: "Equal"
+              values:
+                - "1074025674"   # 0x400454ca TUNSETIFF
+          matchActions:
+            - action: Post
+
+    # Write to tracefs — attacker disabling Tetragon/BPF tracing to hide themselves
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/sys/kernel/tracing"
+                - "/sys/kernel/debug/tracing"
+          matchActions:
+            - action: Post
+
+    # /proc/sys/kernel/perf_event_paranoid write — disabling perf monitoring
+    # Also covers /proc/sys/kernel/dmesg_restrict, /proc/sys/kernel/kptr_restrict
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/proc/sys/kernel/perf_event_paranoid"
+                - "/proc/sys/kernel/dmesg_restrict"
+                - "/proc/sys/kernel/kptr_restrict"
+                - "/proc/sys/kernel/modules_disabled"
+                - "/proc/sysrq-trigger"
+          matchActions:
+            - action: Post
+
+    # Unlink of /etc/ld.so.preload — cleanup after LD_PRELOAD injection
+    # Attacker injected via LD_PRELOAD and is now covering tracks
+    - call: "__x64_sys_unlink"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Equal"
+              values:
+                - "/etc/ld.so.preload"
+          matchActions:
+            - action: Post
+
+    - call: "__x64_sys_unlinkat"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "string"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Equal"
+              values:
+                - "/etc/ld.so.preload"
+          matchActions:
+            - action: Post
+
+    # /proc/*/maps read from a different process — memory map inspection (anti-forensics)
+    # A process reading another process's memory maps is either a debugger or rootkit scanner
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/maps"
+                - "/smaps"
+                - "/mem"
+                - "/pagemap"
+          matchActions:
+            - action: Post
+---
+# TracingPolicy: Execution from writable temp directories (cluster-wide)
+# Catches: binary drop to /tmp, /var/tmp, or /dev/shm followed by execution.
+#          This is the most basic post-exploitation dropper pattern — attacker
+#          downloads payload via curl/wget to a writable dir, then executes it.
+#          Found live in DVWA command injection test (2026-04-25).
+#
+# ATT&CK: T1059.004 (Command and Scripting Interpreter: Unix Shell),
+#          T1027.013 (Obfuscated Files or Information: Encrypted/Encoded File),
+#          T1036.005 (Masquerading: Match Legitimate Name or Location)
+#
+# Noise profile: some CI containers write scripts to /tmp and exec them.
+#   Legitimate processes: build tools, test runners, package managers.
+#   Flag these in triage; attacker pattern is /tmp exec from a web process parent.
+#
+# Note: observe-only. matchActions: Post. Do not add Sigkill until after 2 weeks
+#   of baseline data confirms false positive rate. See item 4 in handoff for the
+#   dedicated fileless-exec enforcement TP (tp-fileless-exec-enforce.yaml).
+#
+# Implementation: kprobe on sys_execve (syscall: true), matchArgs[0] Prefix filter.
+# (Tracepoints generate zero events in this cluster — use kprobe only.)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: tmp-exec
+  annotations:
+    kub0.ai/demo: "true"
+spec:
+  kprobes:
+    # Hook sys_execve — args[0] is the filename (path to binary being exec'd)
+    - call: "sys_execve"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        # /tmp/* — world-writable, classic dropper location
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/tmp/"
+          matchActions:
+            - action: Post
+        # /var/tmp/* — persistent across reboots, used by more sophisticated droppers
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/var/tmp/"
+          matchActions:
+            - action: Post
+        # /dev/shm/* — shared memory filesystem, fully in-memory, zero disk trace
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/dev/shm/"
+          matchActions:
+            - action: Post
+        # /run/user/* — user runtime dir, sometimes writable by non-root
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/run/user/"
+          matchActions:
+            - action: Post
+---
+# TracingPolicy: Unprivileged user namespace creation detection (cluster-wide)
+# Catches: container escape via user namespace (CVE-2023-2640, runc escapes,
+#          privilege escalation chaining through user NS → mount NS → overlay exploits)
+# ATT&CK: T1611 (Escape to Host), T1548 (Abuse Elevation Control Mechanism)
+#
+# Background: Unprivileged user namespaces (create_user_ns without CAP_SYS_ADMIN)
+# are the root cause of a large class of container escapes. An attacker inside a
+# container can create a user NS where they appear as root, then exploit kernel
+# vulnerabilities that require "root in NS" — bypassing container restrictions.
+# Ubuntu enables this by default (kernel.unprivileged_userns_clone=1).
+#
+# Note: Observe-only — NOT using Sigkill (the cilium upstream example does).
+# Reason: some legitimate workloads (chromium sandbox, Firefox, some CI runners)
+# use unprivileged user namespaces. Log first, enforce selectively.
+# To enforce: replace action: Post with action: Sigkill + argError: -1.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: user-namespace-escape
+spec:
+  kprobes:
+    # create_user_ns fires when a process creates a new user namespace.
+    # We filter for callers without CAP_SYS_ADMIN — those are the suspicious ones.
+    # Containers with CAP_SYS_ADMIN are privileged and expected to be able to do this.
+    - call: "create_user_ns"
+      syscall: false
+      args:
+        - index: 0
+          type: "nop"
+      selectors:
+        - matchCapabilities:
+            - type: Effective
+              operator: NotIn
+              isNamespaceCapability: false
+              values:
+                - "CAP_SYS_ADMIN"
+          matchActions:
+            - action: Post  # observe-only; use Sigkill to enforce
+
+    # unshare with CLONE_NEWUSER — another path to user NS creation
+    # clone3 + CLONE_NEWUSER is similar but harder to hook generically
+    - call: "__x64_sys_unshare"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Mask"
+              values:
+                - "268435456"  # CLONE_NEWUSER = 0x10000000
+          matchActions:
+            - action: Post
+{{- end }}

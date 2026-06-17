@@ -26,8 +26,14 @@ Check sensor status:
 
 {{- if .Values.hunt.enabled }}
 
-Hunt TracingPolicies deployed.
-  → 40+ policies covering 11 MITRE ATT&CK tactics
+Hunt TracingPolicies deployed (tier: {{ .Values.hunt.tier }}).
+{{- if eq .Values.hunt.tier "edge" }}
+  → 8 core policies (~100-150Mi) — container escape, credential access, privilege escalation
+{{- else if eq .Values.hunt.tier "standard" }}
+  → 20 policies (~300-500Mi) — edge + C2, cryptomining, lateral movement, persistence
+{{- else }}
+  → 43 policies (~1-2Gi) — full coverage across 11 MITRE ATT&CK tactics
+{{- end }}
   → All policies are observe-only by default (Post action)
 
 Check policies:

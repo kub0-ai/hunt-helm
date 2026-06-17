@@ -1,0 +1,434 @@
+{{- if and .Values.hunt.enabled (or (eq .Values.hunt.tier "edge") (eq .Values.hunt.tier "standard") (eq .Values.hunt.tier "full")) }}
+# Edge tier — 8 core TracingPolicies (~100-150Mi)
+# Included in: edge, standard, full
+---
+# TracingPolicy: Container escape detection (cluster-wide)
+# Catches: namespace escape via clone/unshare/setns, /proc/1/root traversal,
+#          cgroup release_agent writes, nsenter patterns
+# ATT&CK: T1611 (Escape to Host), T1610 (Deploy Container)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: container-escape
+  annotations:
+    kub0.ai/demo: "true"
+spec:
+  kprobes:
+    # unshare — create new namespaces (pivot out of container NS)
+    - call: "__x64_sys_unshare"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # setns — join another process's namespace (host escape)
+    - call: "__x64_sys_setns"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # open_by_handle_at — bypass path-based checks to open files by handle
+    - call: "__x64_sys_open_by_handle_at"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # Access /proc/1 — init process namespace probing (container escape indicator)
+    - call: "fd_install"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/proc/1/"
+                - "/proc/1/root"
+                - "/host"
+                - "/rootfs"
+          matchActions:
+            - action: Post
+
+    # pivot_root — change filesystem root (container escape / rootkit)
+    - call: "__x64_sys_pivot_root"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+        - index: 1
+          type: "string"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # chroot — escape via misconfigured chroot
+    - call: "__x64_sys_chroot"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        - matchActions:
+            - action: Post
+---
+# TracingPolicy: Credential access and secret harvesting (cluster-wide)
+# Catches: ptrace PEEKDATA, /proc/*/mem reads, keyctl, cloud credential files,
+#          environment variable dumps from /proc/*/environ
+# ATT&CK: T1552 (Unsecured Credentials), T1003 (OS Credential Dumping),
+#         T1528 (Steal Application Access Token), T1555 (Credentials from Stores)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: credential-access
+  annotations:
+    kub0.ai/demo: "true"
+spec:
+  kprobes:
+    # ptrace with PTRACE_PEEKDATA/PEEKTEXT — read process memory for credential dump
+    - call: "__x64_sys_ptrace"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # keyctl — access to kernel keyring (credential store)
+    - call: "__x64_sys_keyctl"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+
+    # Access /proc/*/mem, /proc/*/environ, /etc/passwd, cloud credential files
+    - call: "fd_install"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/proc/1/environ"
+                - "/proc/1/mem"
+                - "/etc/passwd"
+                - "/etc/gshadow"
+                - "/.aws/credentials"
+                - "/.aws/config"
+                - "/root/.config/gcloud"
+                - "/root/.kube/config"
+                - "/home"
+                - "/var/lib/kubelet/pods"
+          matchActions:
+            - action: Post
+
+    # Access /run/secrets — Kubernetes service account token reads
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/run/secrets/kubernetes.io/serviceaccount"
+                - "/var/run/secrets/kubernetes.io/serviceaccount"
+          matchActions:
+            - action: Post
+---
+# TracingPolicy: Fileless execution detection and enforcement (cluster-wide)
+# Catches: execveat(fd, "", argv, envp, AT_EMPTY_PATH=0x1000) — the final step
+#          of the T1620 fileless execution chain. Payload was loaded into an
+#          anonymous memfd via memfd_create → write, then execveat runs it
+#          directly from the fd without ever touching the filesystem.
+#          This is kernel-synchronous: Sigkill fires before the process image loads.
+#
+# ATT&CK: T1620 (Reflective Code Loading),
+#          T1027.013 (Obfuscated Files or Information: Encrypted/Encoded File)
+#
+# Noise profile: execveat with AT_EMPTY_PATH (0x1000 / 4096) is extremely rare
+#   in legitimate workloads. Primary users: systemd-run --exec (rare), some
+#   container runtimes on fork+exec paths. Run in observe mode for ≥2 weeks
+#   and baseline before enabling Sigkill.
+#
+# Progression plan:
+#   Phase 1 (now): action: Post — observe and alert. Vigiles AI handles verdict.
+#   Phase 2 (after baseline): action: Sigkill — kernel-synchronous block (<1ms).
+#     This eliminates the 8-10s AI verdict latency for T1620. No AI in the path.
+#     The vigiles-probe AI verdict arrives as confirmation and corpus entry.
+#
+# Implementation: kprobe on sys_execveat (syscall: true).
+#   args[4] = flags (int). AT_EMPTY_PATH = 0x1000 = 4096.
+#   kprobe pattern (not tracepoint) — tracepoints generate zero events in this cluster.
+#   vigiles-probe eBPF handles the precise bitmask check (flags & 0x1000 != 0).
+#
+# PHASE 1 — OBSERVE ONLY. matchActions: Post.
+# Do NOT change to Sigkill until ≥2 weeks of baseline data.
+# Test against containerd/systemd before enabling enforcement.
+#
+# NOTE (2026-04-26): kprobe on sys_execveat fires 0 events despite successful
+# BPF program attachment ("Added kprobe function=__x64_sys_execveat" confirmed).
+# Root cause unknown — possibly an issue with BPF fentry on __x64_sys_execveat
+# on this kernel version. T1620 detection is covered by vigiles-probe's
+# sys_enter_execveat TRACEPOINT (works correctly) and bprm_check_security LSM.
+# This TP remains deployed as a defense-in-depth layer if the kprobe issue resolves
+# in a future Tetragon upgrade.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: fileless-exec-enforce
+spec:
+  kprobes:
+    # Hook sys_execveat — args[1]=pathname (empty for AT_EMPTY_PATH), args[4]=flags
+    - call: "sys_execveat"
+      syscall: true
+      args:
+        # args[0] = dirfd — the fd returned by memfd_create containing the payload
+        - index: 0
+          type: "int"
+        # args[1] = pathname — empty string "" when AT_EMPTY_PATH is set
+        - index: 1
+          type: "string"
+        # args[4] = flags — must include AT_EMPTY_PATH (0x1000 = 4096) for fileless exec
+        - index: 4
+          type: "int"
+      selectors:
+        # AT_EMPTY_PATH (0x1000 = 4096): execute directly from the fd, ignoring pathname.
+        # This is the defining characteristic of fileless execution via memfd_create.
+        - matchArgs:
+            - index: 4
+              operator: "Equal"
+              values:
+                - "4096"
+          matchActions:
+            - action: Post
+---
+# TracingPolicy: Kernel module loading detection (cluster-wide)
+# Catches: rootkit installation via insmod/modprobe, kernel module injection,
+#          automatic module loading triggered by attack code,
+#          module unloading (covers rootkit cleanup attempts)
+# ATT&CK: T1547.006 (Boot or Logon Autostart: Kernel Modules and Extensions),
+#         T1014 (Rootkit)
+# Note: Observe-only. Kernel modules are CAP_SYS_MODULE — containers can't
+#       load them without explicit privilege. Any module load from a container
+#       is high-fidelity signal. From the host, focus on unexpected modules.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: kernel-modules
+spec:
+  kprobes:
+    # Automatic module loading — kernel requests a module by name
+    # Triggered by modprobe-on-demand. In containers this should never fire.
+    - call: "security_kernel_module_request"
+      syscall: false
+      return: true
+      args:
+        - index: 0
+          type: "string"
+      returnArg:
+        index: 0
+        type: "int"
+
+    # Explicit module loading via file path (finit_module syscall path)
+    # Captures the full path of the .ko file being loaded
+    - call: "security_kernel_read_file"
+      syscall: false
+      return: true
+      args:
+        - index: 0
+          type: "file"
+        - index: 1
+          type: "int"
+      returnArg:
+        index: 0
+        type: "int"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Equal"
+              values:
+                - "2"  # READING_MODULE
+
+    # Module initialization — fires for both init_module and finit_module
+    # Captures module struct (name, version, source info)
+    - call: "do_init_module"
+      syscall: false
+      args:
+        - index: 0
+          type: "module"
+
+    # Module unloading — rootkits often unload to cover tracks
+    - call: "free_module"
+      syscall: false
+      args:
+        - index: 0
+          type: "module"
+---
+# TracingPolicy: Privilege escalation detection (cluster-wide)
+# Catches: setuid/setgid, capability manipulation, namespace escapes
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: privilege-escalation
+  annotations:
+    kub0.ai/demo: "true"
+spec:
+  kprobes:
+    # setuid — process changing effective UID
+    - call: "__sys_setuid"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+    # setgid — process changing effective GID
+    - call: "__sys_setgid"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchActions:
+            - action: Post
+    # Kernel module loading — container escape / rootkit
+    - call: "security_kernel_module_request"
+      syscall: false
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        - matchActions:
+            - action: Post
+    # Mount — container escape via mount namespace manipulation
+    - call: "security_sb_mount"
+      syscall: false
+      args:
+        - index: 0
+          type: "string"
+        - index: 1
+          type: "file"
+        - index: 2
+          type: "string"
+      selectors:
+        - matchActions:
+            - action: Post
+---
+# TracingPolicy: Process exec cluster-wide
+# Catches: reverse shells, unexpected binaries in pods, privilege escalation
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: process-exec
+spec:
+  kprobes:
+    - call: "sys_execve"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        - matchActions:
+            - action: Post
+---
+# TracingPolicy: Sensitive file access
+# Catches: credential theft, service account token reads, SSH key access
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: sensitive-file-access
+spec:
+  kprobes:
+    - call: "fd_install"
+      syscall: false
+      args:
+        - index: 0
+          type: "int"
+        - index: 1
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 1
+              operator: "Prefix"
+              values:
+                - "/var/run/secrets"
+                - "/etc/shadow"
+                - "/etc/kubernetes"
+                - "/root/.ssh"
+                - "/home/"
+          matchActions:
+            - action: Post
+---
+# TracingPolicy: setuid(0) privilege escalation (cluster-wide)
+# Catches: process setting its UID to root (setuid=0) — the final step in a
+#          privilege escalation chain. An attacker who has exploited a SUID binary
+#          or a kernel vuln calls setuid(0) to lock in root privileges permanently.
+#
+# ATT&CK: T1548.001 (Abuse Elevation Control Mechanism: Setuid and Setgid)
+#
+# Noise profile: moderate. Containers running as root already have UID=0, so
+#   setuid(0) in those containers is a no-op and may fire from normal workloads.
+#   HIGH signal context: setuid(0) from a process that started with a non-zero UID
+#   (web server, app container, etc.) is the escalation signal.
+#   Vigiles AI + temporal correlator provide the context to distinguish escalation
+#   from no-op root calls.
+#
+# Note: observe-only. Do not Sigkill — setuid(0) from a legitimately-SUID binary
+#   is normal system behavior (ping, su, sudo). Signal value is in the process context.
+#
+# Implementation: kprobe sys_setuid (syscall: true), args[0]=uid (int).
+#   Match uid == 0 (requesting root).
+#   (Tracepoints generate zero events in this cluster — kprobe only.)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: setuid-escalation
+spec:
+  kprobes:
+    # Hook sys_setuid — args[0]=uid. We want setuid(0) = requesting root privileges.
+    - call: "sys_setuid"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        # setuid(0): process requesting root UID — escalation or SUID binary invocation
+        - matchArgs:
+            - index: 0
+              operator: "Equal"
+              values:
+                - "0"
+          matchActions:
+            - action: Post
+{{- end }}

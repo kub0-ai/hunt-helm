@@ -54,7 +54,12 @@ vigiles:
         value: "5"
 
 # Hunt TracingPolicies.
-# Deploys all kub0 TracingPolicies to the cluster (cluster-scoped, no namespace).
+# Deploys kub0 TracingPolicies to the cluster (cluster-scoped, no namespace).
 # Requires Tetragon ≥1.0 to be installed. See https://tetragon.io/docs/installation/
 hunt:
   enabled: true
+  # TracingPolicy tier profile:
+  #   edge     — 8 core TPs (~100-150Mi, for RPi/edge/constrained nodes)
+  #   standard — 20 TPs (~300-500Mi, general-purpose workers)
+  #   full     — all 43 TPs (~1-2Gi, GPU/analysis/security nodes)
+  tier: "full"
