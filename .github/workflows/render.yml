@@ -1,0 +1,25 @@
+name: Check Hunt bundle
+on:
+  pull_request:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: '4.3.0'
+      - name: Check the reviewed bundle, defaults and upgrade profile
+        run: |
+          helm lint .
+          helm template kub0-hunt . -f bundle-values.yaml > "$RUNNER_TEMP/hunt.yaml"
+          printf '%s  %s\n' "$(cat bundle.sha256)" "$RUNNER_TEMP/hunt.yaml" | sha256sum --check
+          helm template kub0-hunt . > "$RUNNER_TEMP/defaults.yaml"
+          test "$(grep -c '^kind: TracingPolicy$' "$RUNNER_TEMP/defaults.yaml")" = 37
+          test "$(grep -c '^kind: TracingPolicyNamespaced$' "$RUNNER_TEMP/defaults.yaml")" = 1
+          helm template kub0-hunt . --set hunt.legacyNamespacePolicies=true > "$RUNNER_TEMP/legacy.yaml"
+          test "$(grep -c '^kind: TracingPolicyNamespaced$' "$RUNNER_TEMP/legacy.yaml")" = 6
