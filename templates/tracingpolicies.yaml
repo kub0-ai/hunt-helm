@@ -951,6 +951,7 @@ spec:
       selectors:
         - matchActions:
             - action: Post
+{{- if .Values.hunt.legacyNamespacePolicies }}
 ---
 # TracingPolicy: DNS and UDP egress monitoring
 # Catches: DNS exfiltration, DNS tunneling, UDP-based C2
@@ -972,6 +973,7 @@ spec:
       selectors:
         - matchActions:
             - action: Post
+{{- end }}
 ---
 # TracingPolicy: Data exfiltration techniques (cluster-wide)
 # Catches: large file reads before network send, clipboard/pipe exfil,
@@ -2201,6 +2203,7 @@ spec:
       selectors:
         - matchActions:
             - action: Post
+{{- if .Values.hunt.legacyNamespacePolicies }}
 ---
 # TracingPolicy: Network egress from agent and jupyter namespaces
 # Catches: C2 callbacks, data exfiltration from agent pods
@@ -2221,6 +2224,8 @@ spec:
       selectors:
         - matchActions:
             - action: Post
+{{- end }}
+{{- if .Values.hunt.legacyNamespacePolicies }}
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicyNamespaced
@@ -2237,6 +2242,8 @@ spec:
       selectors:
         - matchActions:
             - action: Post
+{{- end }}
+{{- if .Values.hunt.legacyNamespacePolicies }}
 ---
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicyNamespaced
@@ -2253,6 +2260,8 @@ spec:
       selectors:
         - matchActions:
             - action: Post
+{{- end }}
+{{- if .Values.hunt.legacyNamespacePolicies }}
 ---
 # Shannon target: CCTV API in networking namespace
 apiVersion: cilium.io/v1alpha1
@@ -2270,6 +2279,7 @@ spec:
       selectors:
         - matchActions:
             - action: Post
+{{- end }}
 ---
 # TracingPolicy: Network reconnaissance detection (cluster-wide)
 # Catches: raw socket creation for port scanning, AF_PACKET for packet capture,
@@ -2944,7 +2954,7 @@ apiVersion: cilium.io/v1alpha1
 kind: TracingPolicyNamespaced
 metadata:
   name: sandbox-network-egress
-  namespace: security
+  namespace: {{ include "hunt.namespace" . }}
 spec:
   kprobes:
     - call: "tcp_connect"

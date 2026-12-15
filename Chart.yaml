@@ -6,7 +6,7 @@ description: >
   the vigiles-probe eBPF sensor that streams behavioral events to the kub0
   analysis engine.
 type: application
-version: 0.1.0
+version: 0.2.0
 appVersion: "0.1.0"
 keywords:
   - security
@@ -19,7 +19,7 @@ keywords:
   - zero-trust
 home: https://kub0.ai
 sources:
-  - https://github.com/kub0-ai/hunt
+  - https://github.com/kub0-ai/hunt-helm
 maintainers:
   - name: kub0
     email: contact@kub0.ai

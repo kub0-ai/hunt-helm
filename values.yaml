@@ -1,16 +1,16 @@
 # kub0 Hunt — Helm values
 # https://kub0.ai/docs/hunt
 
-# Your kub0 API token. Required.
-# Get one at https://kub0.ai/signup or:
-#   curl -sX POST https://kub0.ai/api/signup -H "Content-Type: application/json" \
-#     -d '{"email":"you@example.com"}'
+# By default, provision the kub0-api-key Secret separately in the probe namespace.
+# The probe expects a KUB0_API_KEY entry. This legacy value keeps 0.1 upgrades
+# compatible. Inline secrets are retained in Helm release history.
 token: ""
 
 # Namespace to deploy into.
 namespace:
   # Create the namespace if it doesn't exist.
   create: true
+  privilegedLabels: false
   name: security
 
 # vigiles-probe eBPF sensor.
@@ -19,9 +19,10 @@ namespace:
 # Architecture: amd64 only — the eBPF binary is x86_64-unknown-linux-musl.
 vigiles:
   enabled: true
+  metadataAccess: false
   image:
     repository: ghcr.io/kub0-ai/vigiles-probe
-    tag: latest
+    digest: sha256:8025d7d338f07bfb18b3cb0eab4d8d6a3d80ccbbe76eb6dafa9cd39ac2aa94a4
     pullPolicy: Always
   # API endpoint for event submission. Defaults to the kub0 public API.
   # Override for on-prem deployments: http://detonate-api.security.svc.cluster.local:8080
@@ -36,25 +37,16 @@ vigiles:
       memory: 64Mi
   # amd64 only — arm64 nodes (RPi, Apple Silicon) do not have an eBPF binary.
   nodeSelector:
+    kubernetes.io/os: linux
     kubernetes.io/arch: amd64
   # Tolerate all taints so vigiles-probe runs on control-plane and GPU nodes too.
   tolerations:
     - operator: Exists
-  # Custom DNS config. Overrides ndots behavior that causes FQDN resolution to fail
-  # on some cluster DNS setups (e.g., ASUS router wildcard entries).
-  dnsConfig:
-    nameservers:
-      - "10.43.0.10"   # CoreDNS ClusterIP — override if your cluster IP differs
-    searches:
-      - "security.svc.cluster.local"
-      - "svc.cluster.local"
-      - "cluster.local"
-    options:
-      - name: ndots
-        value: "5"
+  # Use cluster DNS unless an operator provides custom nameservers.
+  dnsConfig: {}
 
-# Hunt TracingPolicies.
-# Deploys all kub0 TracingPolicies to the cluster (cluster-scoped, no namespace).
-# Requires Tetragon ≥1.0 to be installed. See https://tetragon.io/docs/installation/
+# Requires Tetragon and both TracingPolicy CRDs.
 hunt:
   enabled: true
+  # 0.1 upgrades only. Requires networking, council, jupyter and flux-system.
+  legacyNamespacePolicies: false

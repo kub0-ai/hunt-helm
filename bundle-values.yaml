@@ -1,0 +1,6 @@
+# Use with a new, dedicated namespace only. This matches kub0.ai's downloadable bundle.
+namespace:
+  privilegedLabels: true
+vigiles:
+  # The probe watches pod metadata for workload attribution.
+  metadataAccess: true

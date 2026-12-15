@@ -25,15 +25,15 @@ spec:
       securityContext:
         seccompProfile:
           type: Unconfined
+      {{- with .Values.vigiles.dnsConfig }}
       dnsPolicy: "None"
       dnsConfig:
-        nameservers:
-          {{- toYaml .Values.vigiles.dnsConfig.nameservers | nindent 10 }}
-        searches:
-          {{- toYaml .Values.vigiles.dnsConfig.searches | nindent 10 }}
-        options:
-          {{- toYaml .Values.vigiles.dnsConfig.options | nindent 10 }}
+        {{- toYaml . | nindent 8 }}
+      {{- else }}
+      dnsPolicy: ClusterFirst
+      {{- end }}
       serviceAccountName: vigiles-probe
+      automountServiceAccountToken: {{ .Values.vigiles.metadataAccess }}
       # eBPF binary is x86_64-only. Restrict to amd64 nodes.
       nodeSelector:
         {{- toYaml .Values.vigiles.nodeSelector | nindent 8 }}
@@ -41,7 +41,10 @@ spec:
         {{- toYaml .Values.vigiles.tolerations | nindent 8 }}
       containers:
         - name: vigiles-probe
-          image: "{{ .Values.vigiles.image.repository }}:{{ .Values.vigiles.image.tag }}"
+          {{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.vigiles.image.digest) }}
+          {{- fail "vigiles.image.digest requires an immutable sha256 digest" }}
+          {{- end }}
+          image: "{{ .Values.vigiles.image.repository }}@{{ .Values.vigiles.image.digest }}"
           imagePullPolicy: {{ .Values.vigiles.image.pullPolicy }}
           args:
             - "--mode=api"
@@ -59,13 +62,17 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            {{- if .Values.token }}
-            - name: KUB0_TOKEN
+            - name: KUB0_API_KEY
               valueFrom:
                 secretKeyRef:
+                  {{- if .Values.token }}
                   name: kub0-token
                   key: token
-            {{- end }}
+                  {{- else }}
+                  name: kub0-api-key
+                  key: KUB0_API_KEY
+                  {{- end }}
+                  optional: false
           resources:
             {{- toYaml .Values.vigiles.resources | nindent 12 }}
           volumeMounts:
