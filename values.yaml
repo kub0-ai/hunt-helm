@@ -29,8 +29,8 @@ vigiles:
   enabled: true
   metadataAccess: false
   image:
-    repository: ghcr.io/kub0-ai/vigiles-probe
-    digest: sha256:3abd2fe5df0f8fbd48bf3508a95bc13d57356afd6cb0ffccae119776f0608973
+    repository: ghcr.io/kub0-ai/kub0-sensor
+    digest: sha256:3819f54afacc85e072b2212dd9c236052e75ad73a3dcaad09f7340ffc8bb2b1b
     pullPolicy: Always
   logLevel: "info"
   resources:
