@@ -1,39 +1,28 @@
-kub0 Hunt deployed successfully.
-
-Namespace: {{ include "hunt.namespace" . }}
-
-{{- if not .Values.token }}
-
-⚠  WARNING: No API token set. vigiles-probe will fail to authenticate.
-   Set your token:
-     helm upgrade {{ .Release.Name }} oci://ghcr.io/kub0-ai/helm/hunt \
-       --set token=kub0_YOUR_TOKEN_HERE \
-       --namespace {{ include "hunt.namespace" . }}
-
-   Get a token at https://kub0.ai/signup
-{{- end }}
-
+Hunt release {{ .Release.Name }} in {{ include "hunt.namespace" . }}
 {{- if .Values.vigiles.enabled }}
-
-vigiles-probe DaemonSet deployed.
-  → Reports to: {{ .Values.vigiles.apiUrl }}
-  → Architecture: amd64 nodes only (eBPF binary constraint)
-
-Check sensor status:
+{{- if .Values.connect.enabled }}
+Connected: the probe sends program starts to {{ .Values.connect.apiUrl }}.
+{{- if not .Values.token }}
+Provide the kub0-api-key Secret with a KUB0_API_KEY entry before expecting ready pods.
+{{- end }}
+{{- else }}
+Local: events stay in this cluster, in the probe's own log. Nothing is sent to kub0.
+{{- end }}
+Verify in the release's Kubernetes context:
+  kubectl rollout status daemonset/vigiles-probe -n {{ include "hunt.namespace" . }} --timeout=2m
   kubectl get daemonset vigiles-probe -n {{ include "hunt.namespace" . }}
-  kubectl logs -l app=vigiles-probe -n {{ include "hunt.namespace" . }} --tail=50
+Require at least one desired pod and all desired pods ready.
+{{- if .Values.connect.enabled }}
+Then verify a recent event for the correct organization at https://app.kub0.ai/dashboard/hunt.
+{{- else }}
+Then read events as JSON lines:
+  kubectl logs -l app=vigiles-probe -n {{ include "hunt.namespace" . }} --tail=20 --max-log-requests=50
+To send events to an analysis API, provide the kub0-api-key Secret and set connect.enabled=true.
 {{- end }}
-
+{{- end }}
 {{- if .Values.hunt.enabled }}
-
-Hunt TracingPolicies deployed.
-  → 40+ policies covering 11 MITRE ATT&CK tactics
-  → All policies are observe-only by default (Post action)
-
-Check policies:
+Check Tetragon policy status and the intended namespace in the same context.
   kubectl get tracingpolicies
+  kubectl get tracingpoliciesnamespaced -n {{ include "hunt.namespace" . }}
 {{- end }}
-
-Dashboard: https://app.kub0.ai/dashboard/hunt
-Docs:       https://kub0.ai/docs/hunt
-Support:    contact@kub0.ai
+Setup, verification and removal guidance: https://kub0.ai/get-started#kubernetes

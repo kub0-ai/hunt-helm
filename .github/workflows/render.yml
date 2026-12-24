@@ -1,0 +1,37 @@
+name: Check Hunt bundle
+on:
+  pull_request:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: '4.3.0'
+      - name: Check the reviewed bundle, defaults and upgrade profile
+        run: |
+          helm lint .
+          helm template kub0-hunt . -f bundle-values.yaml > "$RUNNER_TEMP/hunt.yaml"
+          printf '%s  %s\n' "$(cat bundle.sha256)" "$RUNNER_TEMP/hunt.yaml" | sha256sum --check
+          helm template kub0-hunt . > "$RUNNER_TEMP/defaults.yaml"
+          test "$(grep -c '^kind: TracingPolicy$' "$RUNNER_TEMP/defaults.yaml")" = 37
+          test "$(grep -c '^kind: TracingPolicyNamespaced$' "$RUNNER_TEMP/defaults.yaml")" = 1
+          for f in hunt.yaml defaults.yaml; do
+            grep -q -- '--mode=stdout' "$RUNNER_TEMP/$f"
+            if grep -nE 'https?://api\.|--api-url|KUB0_API_KEY' "$RUNNER_TEMP/$f"; then
+              echo "a default install must not send events anywhere"; exit 1
+            fi
+          done
+          helm template kub0-hunt . --set connect.enabled=true > "$RUNNER_TEMP/connected.yaml"
+          grep -q -- '--api-url=https://api.kub0.io' "$RUNNER_TEMP/connected.yaml"
+          grep -q 'name: KUB0_API_KEY' "$RUNNER_TEMP/connected.yaml"
+          if helm template kub0-hunt . --set token=x > /dev/null 2>&1; then
+            echo "a token without connect.enabled must be refused"; exit 1
+          fi
+          helm template kub0-hunt . --set hunt.legacyNamespacePolicies=true > "$RUNNER_TEMP/legacy.yaml"
+          test "$(grep -c '^kind: TracingPolicyNamespaced$' "$RUNNER_TEMP/legacy.yaml")" = 6
