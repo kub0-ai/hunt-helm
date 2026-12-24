@@ -1,9 +1,18 @@
 # kub0 Hunt — Helm values
-# https://kub0.ai/docs/hunt
+# https://kub0.ai/get-started#kubernetes
 
-# By default, provision the kub0-api-key Secret separately in the probe namespace.
-# The probe expects a KUB0_API_KEY entry. This legacy value keeps 0.1 upgrades
-# compatible. Inline secrets are retained in Helm release history.
+# Where events go. Off by default: the probe writes events to its own pod log and
+# the chart sets no API address and no key. Turn it on to send program starts to
+# apiUrl for hosted analysis: node name, container ID, process and user IDs, and the
+# program's path and name. Program arguments are never recorded.
+connect:
+  enabled: false
+  # For an analysis API you run yourself, point this at its address.
+  apiUrl: "https://api.kub0.io"
+
+# Only used with connect.enabled. Prefer to provision the kub0-api-key Secret
+# (entry KUB0_API_KEY) separately in the probe namespace. This legacy value keeps
+# 0.1 upgrades compatible. Inline secrets are retained in Helm release history.
 token: ""
 
 # Namespace to deploy into.
@@ -14,19 +23,15 @@ namespace:
   name: security
 
 # vigiles-probe eBPF sensor.
-# Runs as a DaemonSet on every amd64 node. Streams kernel events to the kub0 API.
+# Runs as a DaemonSet on every Linux node, amd64 and arm64.
 # Requires: Linux kernel ≥5.10, Tetragon installed (for TracingPolicy CRDs).
-# Architecture: amd64 only — the eBPF binary is x86_64-unknown-linux-musl.
 vigiles:
   enabled: true
   metadataAccess: false
   image:
     repository: ghcr.io/kub0-ai/vigiles-probe
-    digest: sha256:8025d7d338f07bfb18b3cb0eab4d8d6a3d80ccbbe76eb6dafa9cd39ac2aa94a4
+    digest: sha256:3abd2fe5df0f8fbd48bf3508a95bc13d57356afd6cb0ffccae119776f0608973
     pullPolicy: Always
-  # API endpoint for event submission. Defaults to the kub0 public API.
-  # Override for on-prem deployments: http://detonate-api.security.svc.cluster.local:8080
-  apiUrl: "https://api.kub0.io"
   logLevel: "info"
   resources:
     requests:
@@ -35,10 +40,9 @@ vigiles:
     limits:
       cpu: 100m
       memory: 64Mi
-  # amd64 only — arm64 nodes (RPi, Apple Silicon) do not have an eBPF binary.
+  # The image is published for amd64 and arm64.
   nodeSelector:
     kubernetes.io/os: linux
-    kubernetes.io/arch: amd64
   # Tolerate all taints so vigiles-probe runs on control-plane and GPU nodes too.
   tolerations:
     - operator: Exists

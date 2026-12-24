@@ -1,13 +1,24 @@
 Hunt release {{ .Release.Name }} in {{ include "hunt.namespace" . }}
 {{- if .Values.vigiles.enabled }}
+{{- if .Values.connect.enabled }}
+Connected: the probe sends program starts to {{ .Values.connect.apiUrl }}.
 {{- if not .Values.token }}
 Provide the kub0-api-key Secret with a KUB0_API_KEY entry before expecting ready pods.
+{{- end }}
+{{- else }}
+Local: events stay in this cluster, in the probe's own log. Nothing is sent to kub0.
 {{- end }}
 Verify in the release's Kubernetes context:
   kubectl rollout status daemonset/vigiles-probe -n {{ include "hunt.namespace" . }} --timeout=2m
   kubectl get daemonset vigiles-probe -n {{ include "hunt.namespace" . }}
-Require at least one desired pod and all desired pods ready. Then verify a recent
-event for the correct organization at https://app.kub0.ai/dashboard/hunt.
+Require at least one desired pod and all desired pods ready.
+{{- if .Values.connect.enabled }}
+Then verify a recent event for the correct organization at https://app.kub0.ai/dashboard/hunt.
+{{- else }}
+Then read events as JSON lines:
+  kubectl logs -l app=vigiles-probe -n {{ include "hunt.namespace" . }} --tail=20 --max-log-requests=50
+To send events to an analysis API, provide the kub0-api-key Secret and set connect.enabled=true.
+{{- end }}
 {{- end }}
 {{- if .Values.hunt.enabled }}
 Check Tetragon policy status and the intended namespace in the same context.

@@ -1,16 +1,36 @@
-# Hunt chart 0.2.0
+# Hunt chart 0.3.0
 
 The default render contains 37 cluster policies and one policy in the probe namespace.
-It requires Tetragon, both policy CRDs and Linux amd64 nodes. The privileged probe
-runs with host PID access, tolerates all taints and sends events to https://api.kub0.io.
-It reads KUB0_API_KEY from the externally provisioned kub0-api-key Secret in its
-namespace. Use a dedicated namespace. To keep control over labels and cleanup for
-a pre-provisioned namespace, set namespace.create to false.
+It requires Tetragon, both policy CRDs and Linux nodes, amd64 or arm64. The privileged
+probe runs with host PID access and tolerates all taints. Use a dedicated namespace. To
+keep control over labels and cleanup for a pre-provisioned namespace, set
+namespace.create to false.
+
+## Where events go
+
+By default, nowhere outside your cluster. The probe writes each event as a JSON line to
+its own pod log, and the chart sets no API address and no key. In this mode the probe
+only observes: block rules come from an analysis API, so there are none to apply.
+
+    kubectl logs -l app=vigiles-probe -n security --tail=20 --max-log-requests=50
+
+To use an analysis API, provide a kub0-api-key Secret with a KUB0_API_KEY entry in the
+probe namespace, then set connect.enabled to true. The probe then sends program
+starts and in-memory file creation to connect.apiUrl, which is https://api.kub0.io unless
+you change it. Each event has the node name, container ID, process and user IDs, and the program's path and name.
+A regular health report adds the probe version, block status and event counts. Program
+arguments are never recorded. Set connect.enabled back to false to stop.
 
 Render the kub0.ai bundle profile from this checkout with
 `helm template kub0-hunt . -f bundle-values.yaml`. This profile preserves the
 downloadable bundle's privileged namespace labels and pod metadata access via the
 service account. Review these permissions before installing.
+
+## Migration from 0.2
+
+- Sending events is now opt-in. An upgrade stops sending them unless you set
+  connect.enabled to true. The address moved from vigiles.apiUrl to connect.apiUrl.
+- The probe also schedules on arm64 nodes. Set vigiles.nodeSelector to limit it.
 
 ## Migration from 0.1
 

@@ -1,4 +1,7 @@
 {{- if .Values.vigiles.enabled }}
+{{- if and .Values.token (not .Values.connect.enabled) }}
+{{- fail "token is set but connect.enabled is false: no events would be sent. Set connect.enabled=true, or remove token" }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -34,7 +37,6 @@ spec:
       {{- end }}
       serviceAccountName: vigiles-probe
       automountServiceAccountToken: {{ .Values.vigiles.metadataAccess }}
-      # eBPF binary is x86_64-only. Restrict to amd64 nodes.
       nodeSelector:
         {{- toYaml .Values.vigiles.nodeSelector | nindent 8 }}
       tolerations:
@@ -47,8 +49,13 @@ spec:
           image: "{{ .Values.vigiles.image.repository }}@{{ .Values.vigiles.image.digest }}"
           imagePullPolicy: {{ .Values.vigiles.image.pullPolicy }}
           args:
+            {{- if .Values.connect.enabled }}
             - "--mode=api"
-            - "--api-url={{ .Values.vigiles.apiUrl }}"
+            - "--api-url={{ required "connect.apiUrl is required when connect.enabled is true" .Values.connect.apiUrl }}"
+            {{- else }}
+            # Events go to this pod's log only.
+            - "--mode=stdout"
+            {{- end }}
           securityContext:
             privileged: true
             readOnlyRootFilesystem: true
@@ -62,6 +69,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            {{- if .Values.connect.enabled }}
             - name: KUB0_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -73,6 +81,7 @@ spec:
                   key: KUB0_API_KEY
                   {{- end }}
                   optional: false
+            {{- end }}
           resources:
             {{- toYaml .Values.vigiles.resources | nindent 12 }}
           volumeMounts:
